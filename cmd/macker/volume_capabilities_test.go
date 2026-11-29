@@ -172,6 +172,10 @@ func TestReadOnlyMountGuidanceCarriesTheOperatorChecklist(t *testing.T) {
 
 func TestReadOnlyMountBlockageRejectsOtherOperatingSystems(t *testing.T) {
 	t.Setenv("MACKER_MOUNT_NULLFS", "")
+	// This asks about linux from whatever host runs the suite, which is the point:
+	// the answer comes from the argument, so the test states the same expectation on
+	// a Linux runner and on the Darwin bundle agent. It used to consult the running
+	// host's OS, and a Darwin agent then reported no blockage for linux.
 	blockage := readOnlyMountBlockage("linux")
 	if !strings.Contains(blockage, "Darwin") || !strings.Contains(blockage, "mount_nullfs") {
 		t.Fatalf("blockage = %q, want it to name the platform requirement and the mechanism", blockage)
@@ -256,6 +260,9 @@ func TestVolumeCapabilitiesDarwinReportsSupportedWithHelperAndBundle(t *testing.
 
 func TestVolumeCapabilitiesLinuxRefuses(t *testing.T) {
 	t.Setenv("MACKER_MOUNT_NULLFS", "")
+	// No MACKER_TEST_ALLOW_NULLFS here, so the report answers for linux on its own
+	// terms. A Darwin runner used to make it claim ReadOnlySupported true, because the
+	// non-Darwin branch asked the running kernel instead of the named OS.
 	report := volumeCapabilities("linux", "amd64")
 	if report.ReadOnlySupported {
 		t.Fatalf("report = %+v, want a Linux node to refuse :ro", report)
@@ -603,8 +610,15 @@ func TestReleaseProbeMountDoesNotCallAMountStuckAfterOneBusy(t *testing.T) {
 	useQuickProbeUnmountRetry(t, 3)
 	counter := filepath.Join(t.TempDir(), "attempts")
 	// Busy for the first two attempts, released on the third.
-	script := fakeUmountScript(t, "umount-eventually", "#!/bin/sh\ncount=$(cat \""+counter+"\" 2>/dev/null || echo 0)\ncount=$((count + 1))\necho \"$count\" > \""+counter+"\"\nif [ \"$count\" -lt 3 ]; then\n\tprintf 'umount: %s: Resource busy\\n' \"$1\" >&2\n\texit 1\nfi\nexit 0\n")
+	// Busy for the first two attempts, released on the third. The script uses only shell
+	// builtins because the suite runs it with a PATH that deliberately holds no coreutils:
+	// the same PATH that must hide a real mount helper, so an external `cat` would fail
+	// and the test would measure the environment instead of the retry.
+	script := fakeUmountScript(t, "umount-eventually", "#!/bin/sh\ncount=0\nif [ -f \""+counter+"\" ]; then IFS= read -r count < \""+counter+"\"; fi\ncount=$((count + 1))\necho \"$count\" > \""+counter+"\"\nif [ \"$count\" -lt 3 ]; then\n\tprintf 'umount: %s: Resource busy\\n' \"$1\" >&2\n\texit 1\nfi\nexit 0\n")
 	t.Setenv("MACKER_UMOUNT", script)
+	// The stand-in umount is named by absolute path; a non-root runner still needs a
+	// privilege wrapper to exec it through, or the test measures the host instead.
+	armPassThroughSudo(t)
 	attempts, failure := releaseProbeMount("/tmp/macker-probe-mnt")
 	if failure != "" {
 		t.Fatalf("release after %d attempts = %q, want the third attempt to succeed", attempts, failure)
@@ -618,6 +632,7 @@ func TestReleaseProbeMountReportsTheAttemptsItNeededToLearnAMountIsStuck(t *test
 	useQuickProbeUnmountRetry(t, 3)
 	script := fakeUmountScript(t, "umount-stuck", "#!/bin/sh\nprintf 'umount: %s: Resource busy\\n' \"$1\" >&2\nexit 1\n")
 	t.Setenv("MACKER_UMOUNT", script)
+	armPassThroughSudo(t)
 	attempts, failure := releaseProbeMount("/tmp/macker-probe-mnt")
 	if attempts != 3 {
 		t.Fatalf("release attempts = %d, want every attempt counted when none worked", attempts)
@@ -729,16 +744,22 @@ func TestVolumeCapabilitiesPublishesTheHelperResolutionOrderItActuallyUses(t *te
 		t.Errorf("nullfs_type_names = %q, want the order mount(8) is asked in: %q", got, want)
 	}
 
+	// The order the mount path would really use. A host with no mount helper of any kind
+	// has no order to compare against, and publishing an empty resolution is the correct
+	// answer there, so that case is asserted rather than failed.
+	var reallyUsed []string
 	attempts, err := nullfsMountAttempts("HOST", "CONTAINER")
 	if err != nil {
-		t.Fatalf("nullfsMountAttempts on a node with a mount binary: %v", err)
-	}
-	var reallyUsed []string
-	for _, attempt := range attempts {
-		if len(reallyUsed) > 0 && reallyUsed[len(reallyUsed)-1] == attempt.Binary {
-			continue
+		if report.ResolvedHelper != "" || len(report.AttemptBinaries) != 0 {
+			t.Errorf("report resolves to %q with binaries %q, want an empty resolution on a node where %v", report.ResolvedHelper, report.AttemptBinaries, err)
 		}
-		reallyUsed = append(reallyUsed, attempt.Binary)
+	} else {
+		for _, attempt := range attempts {
+			if len(reallyUsed) > 0 && reallyUsed[len(reallyUsed)-1] == attempt.Binary {
+				continue
+			}
+			reallyUsed = append(reallyUsed, attempt.Binary)
+		}
 	}
 	if got, want := strings.Join(report.AttemptBinaries, " "), strings.Join(reallyUsed, " "); got != want {
 		t.Errorf("mount_attempt_binaries = %q, want the binaries Macker would exec in order: %q", got, want)

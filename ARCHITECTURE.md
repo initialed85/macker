@@ -279,7 +279,7 @@ working around them:
   `/Library/Filesystems/nullfs.fs/Contents/Resources/mount_nullfs` and `mount -t null`
   looks for `null.fs/Contents/Resources/mount_null`, each exiting 72. That is why Macker
   checks both bundle names and asks for both type names, `nullfs` first.
-- Five measurement traps that produced a wrong conclusion here once, recorded
+- Six measurement traps that produced a wrong conclusion here once, recorded
   because all of them are easy to fall into again. First, **the type name decides what
   errno 19 means**: `null` is Linux's name for this filesystem, `nullfs` is Darwin's.
   19 is `ENODEV` on both - Apple's own description of `ENODEV` reads "operation not
@@ -321,6 +321,19 @@ working around them:
   name `bindfs` in every data shape, identically to a made-up name, because this kernel does not
   register that name at all. Source tells you what Apple wrote; only the call tells you what the
   kernel exposes.
+  Sixth, **the runner is not the subject**: `readOnlyMountBlockage` answers a question about
+  the OS named in its argument, and its non-Darwin branch asked `runtime.GOOS` instead, so a
+  Darwin machine asked about linux answered "no blockage" and reported `read_only_supported`
+  true for a host it was not describing. Macker's own CI runs only on Linux, so six tests
+  carried that assumption green for their whole life and the bundle CI darwin agent was the
+  first harness able to see it - the same lesson maclet learned at pipeline 1353. The rule the
+  tests follow now is to stand up the facts of the OS under test instead of borrowing the
+  runner's: `useNullfsBundle` for the null filesystem bundle, `restrictMountSearch` for the
+  mount helpers, `armNullfsNode` for a node whose OS grants the mount, and a pass-through
+  `sudo` rather than the host's, because a test that strips `$PATH` to prove a helper is found
+  by absolute path also hides sudo, and then measures whether the runner happens to be root.
+  The whole suite is verified as root and as `nobody`, since neither the darwin agent nor a
+  container is reliably one or the other.
 - Directory host paths only, because a nullfs mount cannot make a single file
   read-only. A file mount must drop `:ro`.
 - Root or passwordless sudo is required, as with PF and network operations. A node

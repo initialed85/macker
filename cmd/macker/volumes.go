@@ -255,12 +255,11 @@ func resolveHelper(candidates []string, name string) []string {
 	return found
 }
 
-// nullfsAvailable reports whether this node has the Darwin nullfs mount path.
-// MACKER_TEST_ALLOW_NULLFS is a test-only seam so the mount plumbing can be
-// exercised on a Linux CI node; it never changes what a real node accepts.
-func nullfsAvailable() bool {
-	return runtime.GOOS == "darwin" || os.Getenv("MACKER_TEST_ALLOW_NULLFS") != ""
-}
+// Whether a node may attempt a nullfs mount is decided by readOnlyMountBlockage,
+// which answers for the OS it is asked about. It deliberately does not have a
+// runtime.GOOS shortcut here: a Darwin host reporting about another OS must not
+// lend that report its own kernel, and MACKER_TEST_ALLOW_NULLFS is the only way CI
+// arms the plumbing on a non-Darwin host.
 
 func umountBinary() string {
 	if configured := os.Getenv("MACKER_UMOUNT"); configured != "" {

@@ -43,6 +43,35 @@ func readHelperLog(t *testing.T, path string) []string {
 	return lines
 }
 
+// armNullfsNode makes this node look, to Macker, like one whose OS can grant a
+// read-only nullfs mount, whatever OS is running the suite. Three things have to be
+// true before Macker reaches the helper-resolution code at all: the null filesystem
+// bundle exists (useNullfsBundle stands one up in a temp dir), a non-Darwin CI host
+// has the documented seam armed, and mount(8)'s privilege wrapper is findable.
+func armNullfsNode(t *testing.T) {
+	t.Helper()
+	useNullfsBundle(t, true)
+	t.Setenv("MACKER_TEST_ALLOW_NULLFS", "1")
+	armPassThroughSudo(t)
+}
+
+// armPassThroughSudo puts a sudo on PATH that drops its option arguments and execs
+// what it is given. Tests that strip PATH to prove a helper is resolved by absolute
+// path hide sudo as well, and runPrivileged then answers "root or passwordless sudo
+// is required" on any host that is not already root - so the outcome would depend on
+// the machine running the suite rather than on the behaviour under test. Helpers
+// named by absolute path stay unreachable by name, which is the thing those tests are
+// about.
+func armPassThroughSudo(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	passThrough := "#!/bin/sh\nwhile [ \"${1#-}\" != \"$1\" ]; do shift; done\nexec \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte(passThrough), 0o755); err != nil {
+		t.Fatalf("create the pass-through sudo: %v", err)
+	}
+	t.Setenv("PATH", bin)
+}
+
 func TestParseVolumeOptions(t *testing.T) {
 	host := t.TempDir()
 	tests := []struct {
@@ -108,6 +137,10 @@ func TestInstallVolumeReadOnlyMountsNullfsReadOnly(t *testing.T) {
 	t.Setenv("MACKER_MOUNT_NULLFS", mountHelper)
 	t.Setenv("MACKER_UMOUNT", umountHelper)
 	t.Setenv("MACKER_TEST_ALLOW_NULLFS", "1")
+	// Both helpers are named by absolute path, so the only host fact this test needs
+	// is a privilege wrapper to exec them through. Without it the suite passes as root
+	// and fails as anything else.
+	armPassThroughSudo(t)
 
 	rootfs := t.TempDir()
 	host := t.TempDir()
@@ -387,6 +420,7 @@ func TestUsageAdvertisesReadOnlyVolumes(t *testing.T) {
 func TestRemoveUnmountsLiveReadOnlyVolumesBeforeDeletingRootfs(t *testing.T) {
 	umountHelper, umountLog := fakeVolumeHelper(t, "umount", "exit 0")
 	t.Setenv("MACKER_UMOUNT", umountHelper)
+	armPassThroughSudo(t)
 	home := t.TempDir()
 	t.Setenv("MACKER_HOME", home)
 	containerDir := filepath.Join(home, "containers", "demo")
@@ -439,8 +473,7 @@ func TestReadOnlyMountResolvesHelperWithoutSbinOnPath(t *testing.T) {
 	// The helper exists at an absolute path only; $PATH cannot see it.
 	mountNullfsCandidatePaths = []string{helper}
 	mountHelperCandidatePaths = []string{"/nonexistent/mount"}
-	t.Setenv("PATH", "/nonexistent")
-	t.Setenv("MACKER_TEST_ALLOW_NULLFS", "1")
+	armNullfsNode(t)
 
 	rootfs := t.TempDir()
 	host := t.TempDir()
@@ -466,8 +499,7 @@ func TestReadOnlyMountFallsBackToMountWithNullFilesystemType(t *testing.T) {
 	}()
 	mountNullfsCandidatePaths = []string{"/nonexistent/mount_nullfs", "/usr/sbin/mount_nullfs"}
 	mountHelperCandidatePaths = []string{helper}
-	t.Setenv("PATH", "/nonexistent")
-	t.Setenv("MACKER_TEST_ALLOW_NULLFS", "1")
+	armNullfsNode(t)
 
 	rootfs := t.TempDir()
 	host := t.TempDir()
@@ -493,8 +525,7 @@ func TestReadOnlyMountNamesEveryHelperItTried(t *testing.T) {
 	}()
 	mountNullfsCandidatePaths = []string{"/sbin/mount_nullfs", "/usr/sbin/mount_nullfs"}
 	mountHelperCandidatePaths = []string{"/sbin/mount", "/usr/sbin/mount"}
-	t.Setenv("PATH", "/nonexistent")
-	t.Setenv("MACKER_TEST_ALLOW_NULLFS", "1")
+	armNullfsNode(t)
 
 	rootfs := t.TempDir()
 	err := installVolume(rootfs, volume{HostPath: t.TempDir(), ContainerPath: "/data", ReadOnly: true})
@@ -532,8 +563,7 @@ func TestReadOnlyMountReportsEveryAttemptItMade(t *testing.T) {
 	}()
 	mountNullfsCandidatePaths = []string{helper}
 	mountHelperCandidatePaths = []string{mountHelper}
-	t.Setenv("PATH", "/nonexistent")
-	t.Setenv("MACKER_TEST_ALLOW_NULLFS", "1")
+	armNullfsNode(t)
 
 	rootfs := t.TempDir()
 	host := t.TempDir()

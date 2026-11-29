@@ -71,11 +71,14 @@ func nullfsBundleTypeName(bundle string) string {
 
 // readOnlyMountBlockage returns the reason Macker cannot enforce a read-only
 // volume on a given host OS, or an empty string when it may attempt the mount.
-// It does not consult runtime.GOOS, so a test can ask the Darwin question on any
-// node. MACKER_TEST_ALLOW_NULLFS is the documented test seam that lets Linux CI
-// exercise mount plumbing without a Darwin kernel. The explicit helper override
-// is exempt from the bundle check because a helper that calls mount(2) with the
-// null filesystem type does not need mount(8)'s bundle.
+// The answer is about the OS named in the argument and never about the OS running
+// the question, so a test can ask either question on any node. An earlier version
+// consulted runtime.GOOS from the non-Darwin branch, which made a Darwin node
+// answer "no blockage" when asked about linux and report read_only_supported true
+// for a host it was not describing. MACKER_TEST_ALLOW_NULLFS is the documented test
+// seam that lets CI exercise mount plumbing without a Darwin kernel. The explicit
+// helper override is exempt from the bundle check because a helper that calls
+// mount(2) with the null filesystem type does not need mount(8)'s bundle.
 //
 // This text travels further than the terminal. maclet copies it into a Pod's
 // status, so `kubectl describe pod` on a darwin node reads it, which means it
@@ -84,7 +87,10 @@ func nullfsBundleTypeName(bundle string) string {
 // prints.
 func readOnlyMountBlockage(hostOS string) string {
 	if hostOS != "darwin" {
-		if nullfsAvailable() {
+		// The seam, not the running host. A Darwin machine asked about linux has no
+		// bearing on whether linux can mount null, and answering from its own kernel
+		// is what advertised a capability this node does not have.
+		if os.Getenv("MACKER_TEST_ALLOW_NULLFS") != "" {
 			return ""
 		}
 		return fmt.Sprintf("requires a Darwin node: current host is %s; Macker enforces :ro with a Darwin nullfs mount (mount_nullfs, or mount -t null) and rejects :ro rather than pretending to enforce it", hostOS)
@@ -127,7 +133,7 @@ type volumeCapabilityReport struct {
 	NullfsBundles     []string `json:"nullfs_bundles"`
 	NullfsBundleFound bool     `json:"nullfs_bundle_found"`
 	// NullfsBundlePath is the bundle that actually exists, empty when none does.
-	NullfsBundlePath  string `json:"nullfs_bundle_path,omitempty"`
+	NullfsBundlePath string `json:"nullfs_bundle_path,omitempty"`
 	// TypeNames are the filesystem type names Macker asks mount(8) for, in the order
 	// it tries them. Published because a node agent that keeps its own copy of this
 	// order goes silently stale the moment Macker changes it, and then refuses on a
@@ -145,7 +151,7 @@ type volumeCapabilityReport struct {
 	ResolvedHelper string `json:"resolved_helper"`
 	// HelperOverride is the MACKER_MOUNT_NULLFS value when an operator named a helper,
 	// empty otherwise. It replaces the candidate order rather than joining it.
-	HelperOverride string `json:"helper_override,omitempty"`
+	HelperOverride    string `json:"helper_override,omitempty"`
 	WritableMechanism string `json:"writable_mechanism"`
 	Reason            string `json:"reason"`
 	// Guidance is the operator checklist. It is kept separate from Reason because

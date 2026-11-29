@@ -44,6 +44,40 @@ func restrictMountSearch(t *testing.T, nullfsHelpers, mountHelpers []string) {
 	t.Setenv("PATH", "/nonexistent")
 }
 
+// TestResolvedHelperNamingGenericMountIsNotAMountRoute pins the reading maclet had
+// to guard against when it consumed this field. On a macOS node with no nullfs
+// bundle the nullfs helpers resolve to nothing and generic mount(8) resolves, so
+// mount(8) sits first: a non-empty resolved_helper on exactly the node where a
+// read-only nullfs mount cannot be made. A caller that read it as "a mount route
+// exists" would outvote the kernel that answers EPERM at the nullfs entry point, so
+// the pairing of a resolved helper with a refusal is the assertion, and the only
+// claim that a read-only mount works here remains probe_status == "enforced".
+func TestResolvedHelperNamingGenericMountIsNotAMountRoute(t *testing.T) {
+	t.Setenv("MACKER_MOUNT_NULLFS", "")
+	genericMount, _ := fakeVolumeHelper(t, "mount", "exit 72")
+	absent := t.TempDir()
+	restrictMountSearch(t,
+		[]string{filepath.Join(absent, "mount_nullfs"), filepath.Join(absent, "mount_null")},
+		[]string{genericMount})
+
+	report := volumeCapabilities("darwin", "arm64")
+
+	if report.ResolvedHelper != genericMount {
+		t.Fatalf("resolved_helper = %q, want the generic mount(8) at %q: this is the shape where it resolves to something and still cannot mount", report.ResolvedHelper, genericMount)
+	}
+	if report.ReadOnlySupported {
+		t.Errorf("a node whose only helper is generic mount(8) reported read_only_supported true, which is the outvoting maclet defended against")
+	}
+	if report.ProbeStatus != "not_requested" {
+		t.Errorf("probe_status = %q, want not_requested: nothing has proved a read-only mount here", report.ProbeStatus)
+	}
+	for _, helper := range report.Helpers {
+		if strings.Contains(filepath.Base(helper), "mount_null") {
+			t.Errorf("helpers = %q, want no nullfs helper on this shape: %q is not one, and a caller narrowing on mount_null* must find nothing here", report.Helpers, helper)
+		}
+	}
+}
+
 // TestReadOnlyMountBlockageStaysShortAndMakesNoPromise states the contract maclet
 // asked for: maclet copies this text into a Pod's status, so `kubectl describe pod`
 // shows it, and a remedy that cannot work on this OS must not appear in it.

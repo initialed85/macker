@@ -148,6 +148,14 @@ type volumeCapabilityReport struct {
 	// ResolvedHelper is the first entry of AttemptBinaries, empty when nothing
 	// resolved. It is always present so a caller can tell "resolved to nothing" apart
 	// from a field it did not receive.
+	//
+	// Read it as "what Macker would exec first", never as "a nullfs-capable helper
+	// exists": on a macOS node with no nullfs bundle the nullfs helpers resolve to
+	// nothing and generic mount(8) is what sits first, so this field names /sbin/mount
+	// on exactly the nodes where a read-only nullfs mount cannot be made. A caller that
+	// treats a non-empty value as a mount route would outvote a kernel that answers
+	// EPERM at the nullfs entry point. The only claim that a read-only mount works here
+	// is probe_status == "enforced".
 	ResolvedHelper string `json:"resolved_helper"`
 	// HelperOverride is the MACKER_MOUNT_NULLFS value when an operator named a helper,
 	// empty otherwise. It replaces the candidate order rather than joining it.

@@ -279,7 +279,7 @@ working around them:
   `/Library/Filesystems/nullfs.fs/Contents/Resources/mount_nullfs` and `mount -t null`
   looks for `null.fs/Contents/Resources/mount_null`, each exiting 72. That is why Macker
   checks both bundle names and asks for both type names, `nullfs` first.
-- Six measurement traps that produced a wrong conclusion here once, recorded
+- Seven measurement traps that produced a wrong conclusion here once, recorded
   because all of them are easy to fall into again. First, **the type name decides what
   errno 19 means**: `null` is Linux's name for this filesystem, `nullfs` is Darwin's.
   19 is `ENODEV` on both - Apple's own description of `ENODEV` reads "operation not
@@ -324,9 +324,9 @@ working around them:
   Sixth, **the runner is not the subject**: `readOnlyMountBlockage` answers a question about
   the OS named in its argument, and its non-Darwin branch asked `runtime.GOOS` instead, so a
   Darwin machine asked about linux answered "no blockage" and reported `read_only_supported`
-  true for a host it was not describing. Macker's own CI runs only on Linux, so six tests
-  carried that assumption green for their whole life and the bundle CI darwin agent was the
-  first harness able to see it - the same lesson maclet learned at pipeline 1353. The rule the
+  true for a host it was not describing. Macker's own CI runs only on Linux, so the tests that
+  carried that assumption stayed green for their whole life and the bundle CI darwin agent was
+  the first harness able to see it - the same lesson maclet learned at pipeline 1353. The rule the
   tests follow now is to stand up the facts of the OS under test instead of borrowing the
   runner's: `useNullfsBundle` for the null filesystem bundle, `restrictMountSearch` for the
   mount helpers, `armNullfsNode` for a node whose OS grants the mount, and a pass-through
@@ -334,6 +334,18 @@ working around them:
   by absolute path also hides sudo, and then measures whether the runner happens to be root.
   The whole suite is verified as root and as `nobody`, since neither the darwin agent nor a
   container is reliably one or the other.
+  Seventh, **an absent helper can be reported by the OS wrapper rather than by the
+  search**: on macOS, `/sbin/mount` exists whether or not a nullfs bundle does, and it
+  finds and execs the type's helper itself, so on a bundle-less node it dies with
+  `mount: exec /Library/Filesystems/nullfs.fs/Contents/Resources/mount_nullfs: No such
+  file or directory` and exit `EX_OSERR` (72) - measured on icarus-2 at `f77d3b3`. Macker
+  had found a mount binary and run it, so its own "no mount helper was found" sentence
+  never appeared, and `classify()` read the node's prose as `mount_refused`: a kernel
+  verdict attributed to a kernel that was never asked anything, which is what maclet
+  falls back on. `allFailuresReportMissingHelper` now states Macker's sentence when
+  every attempt failed that way, and it states it *only* then, so a real kernel refusal
+  arriving alongside an exec failure still reports the refusal instead of being diluted
+  into "no verdict".
 - Directory host paths only, because a nullfs mount cannot make a single file
   read-only. A file mount must drop `:ro`.
 - Root or passwordless sudo is required, as with PF and network operations. A node

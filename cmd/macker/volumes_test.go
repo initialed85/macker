@@ -515,17 +515,23 @@ func TestReadOnlyMountFallsBackToMountWithNullFilesystemType(t *testing.T) {
 
 // TestReadOnlyMountNamesEveryHelperItTried: when nothing resolves, the error has
 // to tell an operator what was searched and what to run on the node, rather than
-// asserting that a utility ships with macOS.
+// asserting that a utility ships with macOS. The searched paths are inside temp
+// directories precisely because /sbin/mount exists on a Darwin host: naming real
+// system paths would make whether this finds a helper a property of the runner, and
+// the shape under test is a search that finds nothing.
 func TestReadOnlyMountNamesEveryHelperItTried(t *testing.T) {
+	absent := t.TempDir()
+	absent2 := t.TempDir()
 	originalNullfs := mountNullfsCandidatePaths
 	originalMount := mountHelperCandidatePaths
 	defer func() {
 		mountNullfsCandidatePaths = originalNullfs
 		mountHelperCandidatePaths = originalMount
 	}()
-	mountNullfsCandidatePaths = []string{"/sbin/mount_nullfs", "/usr/sbin/mount_nullfs"}
-	mountHelperCandidatePaths = []string{"/sbin/mount", "/usr/sbin/mount"}
+	mountNullfsCandidatePaths = []string{filepath.Join(absent, "mount_nullfs"), filepath.Join(absent2, "mount_nullfs")}
+	mountHelperCandidatePaths = []string{filepath.Join(absent, "mount"), filepath.Join(absent2, "mount")}
 	armNullfsNode(t)
+	t.Setenv("PATH", "/nonexistent")
 
 	rootfs := t.TempDir()
 	err := installVolume(rootfs, volume{HostPath: t.TempDir(), ContainerPath: "/data", ReadOnly: true})
@@ -546,6 +552,118 @@ func TestReadOnlyMountNamesEveryHelperItTried(t *testing.T) {
 		if !strings.Contains(message, want) {
 			t.Fatalf("error = %q, want it to contain %q", message, want)
 		}
+	}
+}
+
+// macMount8MissingHelper is what a BSD mount(8) prints when the filesystem type's
+// own helper is not on the node. Recorded verbatim on icarus-2 (macOS 26.6.2,
+// go1.26.5 darwin/arm64, uid 501 edwardbeech, no nullfs bundle) running the tests at
+// f77d3b3, for both -t nullfs and -t null, exiting 72 (EX_OSERR):
+//
+//	mount: exec /Library/Filesystems/nullfs.fs/Contents/Resources/mount_nullfs: No such file or directory
+const macMount8MissingHelper = "mount: exec /Library/Filesystems/nullfs.fs/Contents/Resources/mount_nullfs: No such file or directory"
+
+// TestReadOnlyMountRecognisesMount8ReportingAMissingHelper covers the second way a
+// node runs out of helpers, the one icarus-2 hit at f77d3b3. Macker found mount(8)
+// and ran it, so its own "no mount helper was found" sentence is never reached -
+// while the kernel was still never asked anything, because mount(8) died trying to
+// exec the type's helper. Asserting the OS's words classify as helper_unavailable
+// rather than mount_refused is the point: mount_refused tells a node agent this node
+// produced a verdict it did not produce.
+func TestReadOnlyMountRecognisesMount8ReportingAMissingHelper(t *testing.T) {
+	helper, _ := fakeVolumeHelper(t, "mount_nullfs", "echo "+strconv.Quote(macMount8MissingHelper)+" >&2; exit 72")
+	mountHelper, _ := fakeVolumeHelper(t, "mount", "echo "+strconv.Quote(macMount8MissingHelper)+" >&2; exit 72")
+	originalNullfs := mountNullfsCandidatePaths
+	originalMount := mountHelperCandidatePaths
+	defer func() {
+		mountNullfsCandidatePaths = originalNullfs
+		mountHelperCandidatePaths = originalMount
+	}()
+	mountNullfsCandidatePaths = []string{helper}
+	mountHelperCandidatePaths = []string{mountHelper}
+	armNullfsNode(t)
+
+	rootfs := t.TempDir()
+	host := t.TempDir()
+	err := installVolume(rootfs, volume{HostPath: host, ContainerPath: "/data", ReadOnly: true})
+	if err == nil {
+		t.Fatal("expected a mount of a helper mount(8) cannot exec to fail")
+	}
+	message := err.Error()
+	for _, want := range []string{
+		// The node's own words, so an operator can see what actually happened...
+		macMount8MissingHelper,
+		mountHelper + " -t nullfs -o ro " + host,
+		// ...and Macker's, because probe_status reads this sentence to tell "the
+		// kernel refused" from "nothing here could ask the kernel".
+		"no mount helper was found",
+		helper,
+		"LookPath(mount_nullfs)",
+		"MACKER_MOUNT_NULLFS",
+	} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("error = %q, want it to contain %q", message, want)
+		}
+	}
+	if strings.Contains(message, "read-only volumes require root or passwordless sudo") {
+		t.Fatalf("a node with no helper must not be told its problem is privilege: %q", message)
+	}
+}
+
+// TestReadOnlyProbeClassifiesHelperAbsenceWithoutDilutingARefusal pins which
+// sentence carries the verdict. helper_unavailable comes from the mount path's own
+// conclusion, stated only when every attempt failed to reach a filesystem type, so
+// a node that got a real kernel answer cannot be talked into "no verdict".
+func TestReadOnlyProbeClassifiesHelperAbsenceWithoutDilutingARefusal(t *testing.T) {
+	absent := readOnlyProbeRun{
+		MountForm:  "/sbin/mount -t nullfs -o ro /tmp/source /tmp/target",
+		MountError: "/sbin/mount -t nullfs -o ro /tmp/source /tmp/target: exit status 72 (" + macMount8MissingHelper + "); no mount helper was found: tried /sbin/mount_nullfs, /usr/sbin/mount_nullfs",
+	}
+	if got := absent.classify(); got != "helper_unavailable" {
+		t.Fatalf("classify() = %q, want helper_unavailable: mount(8) never reached a filesystem type, so this node has no kernel verdict to report", got)
+	}
+	// The OS prose on its own is not a helper-absence claim. It reaches here only via
+	// a path that did not conclude one, and reading it as one would let a refusal be
+	// reported as "no verdict".
+	raw := readOnlyProbeRun{MountError: "/sbin/mount -t nullfs -o ro /tmp/source /tmp/target: exit status 72 (" + macMount8MissingHelper + ")"}
+	if got := raw.classify(); got != "mount_refused" {
+		t.Fatalf("classify() = %q, want mount_refused: only the mount path may declare every attempt a missing helper", got)
+	}
+	refused := readOnlyProbeRun{MountError: "/sbin/mount -t nullfs: null file system not supported"}
+	if got := refused.classify(); got != "mount_refused" {
+		t.Fatalf("classify() = %q, want mount_refused: that is the kernel answering", got)
+	}
+}
+
+// TestReadOnlyMountKeepsAKernelRefusalWhenAHelperIsAlsoMissing is the other half of
+// allFailuresReportMissingHelper: on a node where one attempt cannot exec the helper
+// and another reaches a kernel that says no, the kernel's answer is the finding, and
+// the helper-absence sentence must not be appended to bury it.
+func TestReadOnlyMountKeepsAKernelRefusalWhenAHelperIsAlsoMissing(t *testing.T) {
+	helper, _ := fakeVolumeHelper(t, "mount_nullfs", "echo "+strconv.Quote(macMount8MissingHelper)+" >&2; exit 72")
+	mountHelper, _ := fakeVolumeHelper(t, "mount", "echo 'mount: null file system not supported' >&2; exit 1")
+	originalNullfs := mountNullfsCandidatePaths
+	originalMount := mountHelperCandidatePaths
+	defer func() {
+		mountNullfsCandidatePaths = originalNullfs
+		mountHelperCandidatePaths = originalMount
+	}()
+	mountNullfsCandidatePaths = []string{helper}
+	mountHelperCandidatePaths = []string{mountHelper}
+	armNullfsNode(t)
+
+	rootfs := t.TempDir()
+	host := t.TempDir()
+	err := installVolume(rootfs, volume{HostPath: host, ContainerPath: "/data", ReadOnly: true})
+	if err == nil {
+		t.Fatal("expected a kernel refusal to fail the volume")
+	}
+	message := err.Error()
+	if !strings.Contains(message, "null file system not supported") {
+		t.Fatalf("error = %q, want the kernel's own refusal in it", message)
+	}
+	if strings.Contains(message, "no mount helper was found") {
+		t.Fatalf("error = %q, want no helper-absence claim when a kernel answered something: that verdict would be read as 'no verdict'", message)
 	}
 }
 

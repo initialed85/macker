@@ -189,6 +189,12 @@ type readOnlyProbeRun struct {
 func (p readOnlyProbeRun) classify() string {
 	switch {
 	case p.MountError != "" && strings.Contains(p.MountError, "no mount helper was found"):
+		// Written by the mount path, which states it only when every attempt failed
+		// to reach a filesystem type - either Macker found nothing to run, or mount(8)
+		// ran and could not exec the type's own helper. Both mean no type was reached,
+		// so neither is a verdict about this node's kernel. Deliberately keyed on that
+		// sentence rather than on the OS prose: a kernel refusal arriving alongside an
+		// exec failure is still a refusal, and must not be diluted into "no verdict".
 		return "helper_unavailable"
 	case p.MountError != "" && mountFailureIsPrivilege(p.MountError):
 		return "mount_not_attempted_privilege"

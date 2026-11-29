@@ -163,7 +163,54 @@ func mountReadOnlyVolume(hostPath, target string, mount volume) error {
 		}
 		return nil
 	}
+	if allFailuresReportMissingHelper(failures) {
+		// Every attempt died in mount(8) before it reached a filesystem type, which
+		// is the same fact an empty candidate search states - just arrived at from
+		// the other direction. Say it in Macker's words as well as the node's,
+		// because a caller reading only the OS prose would conclude the kernel had
+		// refused something it was never asked about.
+		return fmt.Errorf("mount %q read-only at %q: %s; %s", hostPath, target,
+			strings.Join(failures, "; "), noMountHelperFound())
+	}
 	return fmt.Errorf("mount %q read-only at %q: %s; read-only volumes require root or passwordless sudo", hostPath, target, strings.Join(failures, "; "))
+}
+
+// noMountHelperFound is the one place that sentence is written, so a node that
+// finds no candidate and a node whose mount(8) cannot exec the type helper carry
+// the same claim to the operator and to probe_status.
+func noMountHelperFound() string {
+	return fmt.Sprintf("no mount helper was found: tried %s and LookPath(mount_nullfs), then %s and LookPath(mount); confirm on the node with `ls -l /sbin/mount_nullfs` and `sudo /sbin/mount -t nullfs -o ro SOURCE TARGET`, or name the helper explicitly with MACKER_MOUNT_NULLFS", strings.Join(mountNullfsCandidatePaths, ", "), strings.Join(mountHelperCandidatePaths, ", "))
+}
+
+// mountReportedMissingHelper recognises the way a BSD mount(8) reports that a
+// filesystem type's own helper is absent. mount(8) locates the helper inside
+// /Library/Filesystems/<type>.fs and execs it itself, so on a node with no nullfs
+// bundle the failure belongs to mount(8), not to the kernel. Measured on icarus-2
+// (macOS 26.6.2, go1.26.5 darwin/arm64, uid 501) at f77d3b3:
+//
+//	mount: exec /Library/Filesystems/nullfs.fs/Contents/Resources/mount_nullfs: No such file or directory
+//
+// which exits EX_OSERR (72) for both -t nullfs and -t null. The important part is
+// that Macker did find a mount binary and did run it, so its own "no mount helper
+// was found" sentence never appears here even though the fact it states is true.
+func mountReportedMissingHelper(failure string) bool {
+	return strings.Contains(failure, "mount: exec ") &&
+		strings.Contains(failure, "No such file or directory")
+}
+
+// allFailuresReportMissingHelper is true only when every attempt got the same
+// answer, so one kernel refusal mixed with one exec failure still reports the
+// refusal rather than hiding it behind a helper-absence verdict.
+func allFailuresReportMissingHelper(failures []string) bool {
+	if len(failures) == 0 {
+		return false
+	}
+	for _, failure := range failures {
+		if !mountReportedMissingHelper(failure) {
+			return false
+		}
+	}
+	return true
 }
 
 // mountAttempt is one concrete command Macker tries when mounting a read-only
@@ -225,7 +272,7 @@ func nullfsMountAttempts(hostPath, target string) ([]mountAttempt, error) {
 		}
 	}
 	if len(attempts) == 0 {
-		return nil, fmt.Errorf("no mount helper was found: tried %s and LookPath(mount_nullfs), then %s and LookPath(mount); confirm on the node with `ls -l /sbin/mount_nullfs` and `sudo /sbin/mount -t nullfs -o ro SOURCE TARGET`, or name the helper explicitly with MACKER_MOUNT_NULLFS", strings.Join(mountNullfsCandidatePaths, ", "), strings.Join(mountHelperCandidatePaths, ", "))
+		return nil, errors.New(noMountHelperFound())
 	}
 	return attempts, nil
 }
